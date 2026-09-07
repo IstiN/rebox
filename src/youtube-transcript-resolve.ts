@@ -1,6 +1,31 @@
+import crypto from 'node:crypto';
+
 const INNERTUBE_URL = 'https://www.youtube.com/youtubei/v1/player?prettyPrint=false';
 const WEB_UA =
   'Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/124.0.0.0 Safari/537.36';
+
+// YouTube bot-checks datacenter IPs ("Sign in to confirm you're not a bot" /
+// LOGIN_REQUIRED). Logged-in cookies are the reliable way through: set
+// REBOX_YOUTUBE_COOKIE to a browser "Cookie:" header string (needs at least
+// SID/HSID/SSID/SAPISID/APISID + VISITOR_INFO1_LIVE). When SAPISID is present,
+// innertube requests get a proper SAPISIDHASH Authorization header.
+function youtubeCookie(): string {
+  return (process.env.REBOX_YOUTUBE_COOKIE ?? '').trim();
+}
+
+function hasYoutubeCookie(): boolean {
+  return youtubeCookie().length > 0;
+}
+
+function sapisidAuthHeader(origin = 'https://www.youtube.com'): Record<string, string> {
+  const cookie = youtubeCookie();
+  const m = cookie.match(/SAPISID=([^\s;]+)/);
+  if (!m) return {};
+  const sapisid = m[1];
+  const ts = Math.floor(Date.now() / 1000);
+  const hash = crypto.createHash('sha1').update(`${ts}_${sapisid}_${origin}`).digest('hex');
+  return { Authorization: `SAPISIDHASH ${ts}_${hash}`, Origin: origin };
+}
 
 // Multiple innertube clients are tried in order: datacenter IPs (Cloud Run, GCP, AWS)
 // often get degraded responses ("bot check") for a specific client while others still
@@ -82,14 +107,21 @@ export async function listCaptionTracks(
   videoId: string,
   fetchImpl: typeof fetch = fetch,
 ): Promise<YoutubeCaptionTrack[] | undefined> {
-  for (const client of INNERTUBE_CLIENTS) {
+  // With logged-in cookies the WEB client is the one that actually uses them.
+  const clients = hasYoutubeCookie()
+    ? [...INNERTUBE_CLIENTS].sort((a, b) => (a.label === 'WEB' ? -1 : b.label === 'WEB' ? 1 : 0))
+    : INNERTUBE_CLIENTS;
+  for (const client of clients) {
     try {
+      const authHeaders = client.label === 'WEB' ? sapisidAuthHeader() : {};
       const res = await fetchImpl(INNERTUBE_URL, {
         method: 'POST',
         headers: {
           'Content-Type': 'application/json',
           'User-Agent': client.userAgent,
+          ...(hasYoutubeCookie() ? { Cookie: youtubeCookie() } : {}),
           ...(client.headers ?? {}),
+          ...authHeaders,
         },
         body: JSON.stringify({
           context: {
@@ -133,7 +165,11 @@ export async function listCaptionTracksFromWatchPage(
 ): Promise<YoutubeCaptionTrack[]> {
   const html = await (
     await fetchImpl(`https://www.youtube.com/watch?v=${encodeURIComponent(videoId)}`, {
-      headers: { 'User-Agent': WEB_UA },
+      headers: {
+        'User-Agent': WEB_UA,
+        'Accept-Language': 'en-US,en;q=0.9',
+        ...(hasYoutubeCookie() ? { Cookie: youtubeCookie() } : {}),
+      },
     })
   ).text();
 
@@ -177,7 +213,10 @@ export async function fetchTranscriptForTrack(
     }
 
     const res = await fetchImpl(baseUrl, {
-      headers: { 'User-Agent': WEB_UA },
+      headers: {
+        'User-Agent': WEB_UA,
+        ...(hasYoutubeCookie() ? { Cookie: youtubeCookie() } : {}),
+      },
     });
     if (!res.ok) return null;
     const xml = await res.text();
