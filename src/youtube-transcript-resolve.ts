@@ -1,11 +1,45 @@
 const INNERTUBE_URL = 'https://www.youtube.com/youtubei/v1/player?prettyPrint=false';
-const ANDROID_CLIENT_VERSION = '20.10.38';
-const ANDROID_CONTEXT = {
-  client: { clientName: 'ANDROID', clientVersion: ANDROID_CLIENT_VERSION },
-} as const;
-const ANDROID_UA = `com.google.android.youtube/${ANDROID_CLIENT_VERSION} (Linux; U; Android 14)`;
 const WEB_UA =
-  'Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_4) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/85.0.4183.83 Safari/537.36,gzip(gfe)';
+  'Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/124.0.0.0 Safari/537.36';
+
+// Multiple innertube clients are tried in order: datacenter IPs (Cloud Run, GCP, AWS)
+// often get degraded responses ("bot check") for a specific client while others still
+// return captionTracks. Keep versions reasonably recent — stale ones get downgraded first.
+type InnertubeClient = {
+  label: string;
+  clientName: string;
+  clientVersion: string;
+  userAgent: string;
+  headers?: Record<string, string>;
+};
+
+const INNERTUBE_CLIENTS: InnertubeClient[] = [
+  {
+    label: 'ANDROID',
+    clientName: 'ANDROID',
+    clientVersion: '20.10.38',
+    userAgent: 'com.google.android.youtube/20.10.38 (Linux; U; Android 14) gzip',
+  },
+  {
+    label: 'IOS',
+    clientName: 'IOS',
+    clientVersion: '20.10.4',
+    userAgent:
+      'com.google.ios.youtube/20.10.4 (iPhone16,2; U; CPU iOS 18_1_0 like Mac OS X;)',
+  },
+  {
+    label: 'WEB',
+    clientName: 'WEB',
+    clientVersion: '2.20260901.01.00',
+    userAgent: WEB_UA,
+    headers: {
+      Origin: 'https://www.youtube.com',
+      Referer: 'https://www.youtube.com/',
+      'X-Youtube-Client-Name': '1',
+      'X-Youtube-Client-Version': '2.20260901.01.00',
+    },
+  },
+];
 
 export type YoutubeCaptionTrack = {
   languageCode: string;
@@ -48,23 +82,47 @@ export async function listCaptionTracks(
   videoId: string,
   fetchImpl: typeof fetch = fetch,
 ): Promise<YoutubeCaptionTrack[] | undefined> {
-  try {
-    const res = await fetchImpl(INNERTUBE_URL, {
-      method: 'POST',
-      headers: {
-        'Content-Type': 'application/json',
-        'User-Agent': ANDROID_UA,
-      },
-      body: JSON.stringify({ context: ANDROID_CONTEXT, videoId }),
-    });
-    if (!res.ok) return undefined;
-    const json = (await res.json()) as {
-      captions?: { playerCaptionsTracklistRenderer?: { captionTracks?: YoutubeCaptionTrack[] } };
-    };
-    const tracks = json?.captions?.playerCaptionsTracklistRenderer?.captionTracks;
-    if (Array.isArray(tracks) && tracks.length > 0) return tracks;
-  } catch {
-    return undefined;
+  for (const client of INNERTUBE_CLIENTS) {
+    try {
+      const res = await fetchImpl(INNERTUBE_URL, {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/json',
+          'User-Agent': client.userAgent,
+          ...(client.headers ?? {}),
+        },
+        body: JSON.stringify({
+          context: {
+            client: {
+              clientName: client.clientName,
+              clientVersion: client.clientVersion,
+              hl: 'en',
+              gl: 'US',
+            },
+          },
+          videoId,
+          contentCheckOk: true,
+          racyCheckOk: true,
+        }),
+      });
+      if (!res.ok) {
+        console.warn(`[youtube-transcript] innertube ${client.label}: HTTP ${res.status}`);
+        continue;
+      }
+      const json = (await res.json()) as {
+        playabilityStatus?: { status?: string; reason?: string };
+        captions?: { playerCaptionsTracklistRenderer?: { captionTracks?: YoutubeCaptionTrack[] } };
+      };
+      const tracks = json?.captions?.playerCaptionsTracklistRenderer?.captionTracks;
+      if (Array.isArray(tracks) && tracks.length > 0) return tracks;
+      const ps = json?.playabilityStatus;
+      console.warn(
+        `[youtube-transcript] innertube ${client.label}: no captionTracks (playability=${ps?.status ?? 'unknown'}${ps?.reason ? `, reason=${ps.reason}` : ''})`,
+      );
+    } catch (e) {
+      const msg = e instanceof Error ? e.message : String(e);
+      console.warn(`[youtube-transcript] innertube ${client.label}: ${msg}`);
+    }
   }
   return undefined;
 }
@@ -89,11 +147,15 @@ export async function listCaptionTracksFromWatchPage(
   }
 
   const player = parseInlineJson(html, 'ytInitialPlayerResponse') as {
+    playabilityStatus?: { status?: string; reason?: string };
     captions?: { playerCaptionsTracklistRenderer?: { captionTracks?: YoutubeCaptionTrack[] } };
   } | null;
   const tracks = player?.captions?.playerCaptionsTracklistRenderer?.captionTracks;
   if (!Array.isArray(tracks) || tracks.length === 0) {
-    throw new Error(`Transcript is disabled on this video (${videoId})`);
+    const ps = player?.playabilityStatus;
+    throw new Error(
+      `Transcript is disabled on this video (${videoId}) [watch-page playability=${ps?.status ?? 'unknown'}${ps?.reason ? `, reason=${ps.reason}` : ''}]`,
+    );
   }
   return tracks;
 }
