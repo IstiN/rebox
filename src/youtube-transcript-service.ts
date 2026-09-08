@@ -62,24 +62,37 @@ async function fetchTranscriptViaYtDlp(
       '-f', 'sb0',
       '--write-subs',
       '--write-auto-subs',
-      '--sub-langs', process.env.REBOX_YTDLP_SUB_LANGS ?? 'en.*,ru.*',
+      '--sub-langs', process.env.REBOX_YTDLP_SUB_LANGS ?? 'en,ru,en-orig,ru-en',
       '--sub-format', 'vtt/best',
       ...(cookieFile ? ['--cookies', cookieFile] : []),
       '-o', path.join(dir, '%(id)s'),
       `https://www.youtube.com/watch?v=${videoId}`,
     ];
-    await new Promise((resolve, reject) => {
-      const child = spawn(ytdlpBin, args, { stdio: ['ignore', 'ignore', 'pipe'] });
-      let stderr = '';
-      child.stderr.on('data', (d) => {
-        stderr += String(d);
+    const runYtDlp = () =>
+      new Promise((resolve, reject) => {
+        const child = spawn(ytdlpBin, args, { stdio: ['ignore', 'ignore', 'pipe'] });
+        let stderr = '';
+        child.stderr.on('data', (d) => {
+          stderr += String(d);
+        });
+        child.on('error', reject);
+        child.on('close', (code) => {
+          if (code === 0) resolve(null);
+          else reject(new Error(`yt-dlp exited with code ${code}: ${stderr.slice(-300).trim()}`));
+        });
       });
-      child.on('error', reject);
-      child.on('close', (code) => {
-        if (code === 0) resolve(null);
-        else reject(new Error(`yt-dlp exited with code ${code}: ${stderr.slice(-300).trim()}`));
-      });
-    });
+    try {
+      await runYtDlp();
+    } catch (e) {
+      const msg = e instanceof Error ? e.message : String(e);
+      // YouTube rate-limits timedtext bursts (HTTP 429) — back off and retry once
+      if (/429|Too Many Requests/i.test(msg)) {
+        await new Promise((r) => setTimeout(r, 10_000));
+        await runYtDlp();
+      } else {
+        throw e;
+      }
+    }
     const files = await readdir(dir);
     const best = pickBestVttFile(files);
     if (!best) throw new Error('yt-dlp produced no subtitle files');
