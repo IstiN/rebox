@@ -9,7 +9,7 @@ const WEB_UA =
 // REBOX_YOUTUBE_COOKIE to a browser "Cookie:" header string (needs at least
 // SID/HSID/SSID/SAPISID/APISID + VISITOR_INFO1_LIVE). When SAPISID is present,
 // innertube requests get a proper SAPISIDHASH Authorization header.
-function youtubeCookie(): string {
+export function youtubeCookie(): string {
   return (process.env.REBOX_YOUTUBE_COOKIE ?? '').trim();
 }
 
@@ -72,7 +72,7 @@ export type YoutubeCaptionTrack = {
   kind?: string;
 };
 
-type TranscriptRow = { text: string; duration: number; offset: number; lang?: string };
+export type TranscriptRow = { text: string; duration: number; offset: number; lang?: string };
 
 function parseInlineJson(html: string, globalName: string): unknown | null {
   const prefix = `var ${globalName} = `;
