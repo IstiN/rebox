@@ -69,7 +69,7 @@ async function fetchTranscriptViaYtDlp(
       `https://www.youtube.com/watch?v=${videoId}`,
     ];
     const runYtDlp = () =>
-      new Promise((resolve, reject) => {
+      new Promise<string>((resolve, reject) => {
         const child = spawn(ytdlpBin, args, { stdio: ['ignore', 'ignore', 'pipe'] });
         let stderr = '';
         child.stderr.on('data', (d) => {
@@ -77,25 +77,41 @@ async function fetchTranscriptViaYtDlp(
         });
         child.on('error', reject);
         child.on('close', (code) => {
-          if (code === 0) resolve(null);
+          if (code === 0) resolve(stderr);
           else reject(new Error(`yt-dlp exited with code ${code}: ${stderr.slice(-300).trim()}`));
         });
       });
+    let lastError: unknown;
     try {
       await runYtDlp();
     } catch (e) {
+      lastError = e;
       const msg = e instanceof Error ? e.message : String(e);
-      // YouTube rate-limits timedtext bursts (HTTP 429) — back off and retry once
-      if (/429|Too Many Requests/i.test(msg)) {
-        await new Promise((r) => setTimeout(r, 10_000));
-        await runYtDlp();
+      // A non-zero exit often still leaves some subtitle files behind
+      // (e.g. "en" downloaded, "ru" hit an HTTP 429). Only back off and
+      // retry when nothing was produced at all.
+      let produced = false;
+      try {
+        produced = (await readdir(dir)).some((f) => f.toLowerCase().endsWith('.vtt'));
+      } catch {
+        produced = false;
+      }
+      if (!produced) {
+        if (/429|Too Many Requests/i.test(msg)) {
+          await new Promise((r) => setTimeout(r, 10_000));
+          await runYtDlp();
+        } else {
+          throw e;
+        }
       } else {
-        throw e;
+        console.warn(`[youtube-transcript] yt-dlp exited non-zero but produced subtitles: ${msg}`);
       }
     }
     const files = await readdir(dir);
     const best = pickBestVttFile(files);
-    if (!best) throw new Error('yt-dlp produced no subtitle files');
+    if (!best) {
+      throw lastError instanceof Error ? lastError : new Error('yt-dlp produced no subtitle files');
+    }
     const vtt = await readFile(path.join(dir, best), 'utf8');
     const rows = parseVtt(vtt);
     if (rows.length === 0) throw new Error('yt-dlp transcript parsed to zero rows');
