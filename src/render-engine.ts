@@ -47,6 +47,59 @@ export class Limiter {
   }
 }
 
+export const NETWORK_IDLE_TIMEOUT_MS = 10_000;
+
+/** Cloudflare marker scripts can also occur on healthy pages; require challenge UI copy too. */
+export function isChallengeDocument(html: string, title: string): boolean {
+  if (/^(?:just a moment(?:\.{3})?|attention required!|please wait\.\.\.|one moment(?:\.{3})?)\s*(?:\||$)/i.test(title.trim())) {
+    return true;
+  }
+
+  const challengeUi = /window\._cf_chl_opt|id=["']challenge-(?:form|stage)["']|cf-browser-verification/i.test(html);
+  const challengeScript = /cdn-cgi\/challenge-platform|challenge-platform\/|cf-chl-/i.test(html);
+  const verificationCopy = /checking your browser|checking if the site connection is secure|verify you are human|enable javascript and cookies to continue|performing security verification|проверка браузера|подтвердите, что вы человек/i.test(html);
+  return challengeUi || (challengeScript && verificationCopy);
+}
+
+/** Wait for late XHR rendering as well as the configured hydration delay. */
+export async function waitForRenderedContent(page: Page, settleMs: number): Promise<void> {
+  try {
+    await page.waitForLoadState('networkidle', { timeout: NETWORK_IDLE_TIMEOUT_MS });
+  } catch (e) {
+    if (!(e instanceof Error) || e.name !== 'TimeoutError') throw e;
+  }
+
+  if (settleMs > 0) {
+    await page.evaluate(
+      (ms) => new Promise<void>((resolve) => setTimeout(resolve, ms)),
+      settleMs,
+    );
+  }
+}
+
+async function pageContainsChallenge(page: Page): Promise<boolean> {
+  const [html, title] = await Promise.all([page.content(), page.title()]);
+  return isChallengeDocument(html, title);
+}
+
+/** One reload can consume a clearance cookie set by a completed JS challenge. */
+export async function navigateWithChallengeRecovery(page: Page, nav: NavParams): Promise<void> {
+  const options = { waitUntil: nav.waitUntil, timeout: nav.timeoutMs };
+  await page.goto(nav.url, options);
+  await waitForRenderedContent(page, nav.settleMs);
+  if (!(await pageContainsChallenge(page))) return;
+
+  await page.reload(options);
+  await waitForRenderedContent(page, nav.settleMs);
+  if (await pageContainsChallenge(page)) {
+    throw new ReboxHttpError(
+      'CHALLENGE_BLOCKED',
+      'The upstream site returned an anti-bot challenge that remained after one reload',
+      502,
+    );
+  }
+}
+
 export class RenderEngine {
   private browser: Browser | null = null;
   /** Chrome-like UA derived from `browser.version()`; avoids HeadlessChrome default. */
@@ -97,19 +150,17 @@ export class RenderEngine {
     const browser = await this.ensureBrowser();
     const context = await browser.newContext({
       viewport: { width: nav.viewportW, height: nav.viewportH },
-      locale: nav.locale,
+      locale: nav.locale ?? 'en-US',
       userAgent: nav.userAgent ?? this.chromeLikeUserAgent ?? undefined,
     });
     await context.addInitScript(patchNavigatorWebdriver);
     const page = await context.newPage();
     const t0 = Date.now();
     try {
-      await page.goto(nav.url, {
-        waitUntil: nav.waitUntil,
-        timeout: nav.timeoutMs,
-      });
+      await navigateWithChallengeRecovery(page, nav);
     } catch (e) {
       await context.close().catch(() => {});
+      if (e instanceof ReboxHttpError) throw e;
       const msg = e instanceof Error ? e.message : String(e);
       if (/timeout|Timeout/i.test(msg)) {
         throw new ReboxHttpError('TIMEOUT', msg, 408);
@@ -117,13 +168,6 @@ export class RenderEngine {
       throw new ReboxHttpError('NAVIGATION_FAILED', msg, 502);
     }
     const navigationMs = Date.now() - t0;
-
-    if (nav.settleMs > 0) {
-      await page.evaluate(
-        (ms) => new Promise<void>((resolve) => setTimeout(resolve, ms)),
-        nav.settleMs,
-      );
-    }
 
     if (screenshot?.fullPage) {
       await expandNestedScrollRootsForFullPage(page);
